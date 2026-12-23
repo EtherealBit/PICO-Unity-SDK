@@ -6857,6 +6857,46 @@ namespace ByteDance.PICO.XR
                 return true;
             }
 
+            // escape-room-mr: locates an anchor and returns its pose with the raw location flags, even when the
+            // flags aren't all set (TryConvertLocation zeroes the pose then). Used by PXR_AnchorSubsystem to report
+            // tracking state and to keep anchors updated while the headset relocalizes.
+            internal static PxrResult UPxr_LocateAnchorWithFlags(
+                ulong anchorHandle,
+                out Vector3 position,
+                out Quaternion rotation,
+                out ulong locationFlags)
+            {
+                XrSpaceLocation location = new XrSpaceLocation()
+                {
+                    type = XrStructureType.XR_TYPE_SPACE_LOCATION,
+                };
+#if (UNITY_ANDROID && !UNITY_EDITOR) || PICO_LIVE_PREVIEW
+                var pxrResult = Pxr_LocateAnchorRaw(anchorHandle, ref location);
+#else
+                var pxrResult = (int)PxrResult.Unknown;
+#endif
+                locationFlags = 0;
+                position = Vector3.zero;
+                rotation = Quaternion.identity;
+                var result = UPxr_ConvertIntToPxrResult(pxrResult);
+                if (result != PxrResult.SUCCESS)
+                {
+                    return result;
+                }
+
+                locationFlags = location.locationFlags;
+                rotation = new Quaternion(
+                    location.pose.orientation.x,
+                    location.pose.orientation.y,
+                    -location.pose.orientation.z,
+                    -location.pose.orientation.w);
+                position = new Vector3(
+                    location.pose.position.x,
+                    location.pose.position.y,
+                    -location.pose.position.z);
+                return result;
+            }
+
             public static PxrResult UPxr_LocateAnchorRaw(
                 ulong anchorHandle,
                 out Vector3 position,

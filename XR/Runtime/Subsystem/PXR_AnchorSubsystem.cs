@@ -32,6 +32,18 @@ namespace ByteDance.PICO.XR
             private Dictionary<ulong, XRAnchor> handleToXRAnchorMap;
             private HashSet<ulong> managedAnchorHandles;
             private Dictionary<Guid, ulong> lastAnchorToTime;
+            // escape-room-mr: when GetChanges next locates each anchor (realtimeSinceStartup)
+            private Dictionary<ulong, float> nextLocateTime;
+            private readonly List<XRAnchor> updatedAnchorList = new List<XRAnchor>();
+            private readonly List<ulong> updatedHandleList = new List<ulong>();
+            // Locate untracked anchors often (the headset is relocalizing), tracked ones rarely: each locate logs a
+            // line on the native side.
+            private const float UntrackedLocateInterval = 0.2f;
+            private const float TrackedLocateInterval = 1f;
+            private const PxrSpaceLocationFlags PoseValidFlags =
+                PxrSpaceLocationFlags.OrientationValid | PxrSpaceLocationFlags.PositionValidBit;
+            private const PxrSpaceLocationFlags PoseTrackedFlags = PoseValidFlags |
+                PxrSpaceLocationFlags.OrientationTracked | PxrSpaceLocationFlags.PositionTracked;
 #endif
             private bool isInit = false;
 
@@ -105,10 +117,93 @@ namespace ByteDance.PICO.XR
                     defaultAnchor, sizeof(XRAnchor), allocator);
 
                 return trackableChanges;
+#elif ENABLE_PICO_XR_SDK || ENABLE_PICO_OPENXR_SDK
+                // escape-room-mr: report pose and tracking state changes of the anchors this provider created or
+                // loaded. Upstream returned no changes here, so an anchor kept the pose it had when it was loaded,
+                // which is (0, 0, 0) when it was loaded before the headset had relocalized in its room map.
+                if (!isInit || handleToXRAnchorMap.Count == 0)
+                {
+                    return new TrackableChanges<XRAnchor>();
+                }
+
+                updatedAnchorList.Clear();
+                updatedHandleList.Clear();
+                var now = Time.realtimeSinceStartup;
+                foreach (var entry in handleToXRAnchorMap)
+                {
+                    if (nextLocateTime.TryGetValue(entry.Key, out var next) && now < next)
+                    {
+                        continue;
+                    }
+
+                    var current = entry.Value;
+                    var located = LocateWithTrackingState(entry.Key, current.trackableId, current.pose, current.nativePtr);
+                    nextLocateTime[entry.Key] = now + (located.trackingState == TrackingState.Tracking
+                        ? TrackedLocateInterval
+                        : UntrackedLocateInterval);
+
+                    if (located.trackingState != current.trackingState || !IsSamePose(located.pose, current.pose))
+                    {
+                        updatedAnchorList.Add(located);
+                        updatedHandleList.Add(entry.Key);
+                    }
+                }
+
+                for (var i = 0; i < updatedHandleList.Count; i++)
+                {
+                    handleToXRAnchorMap[updatedHandleList[i]] = updatedAnchorList[i];
+                }
+
+                if (updatedAnchorList.Count == 0)
+                {
+                    return new TrackableChanges<XRAnchor>();
+                }
+
+                var added = new NativeArray<XRAnchor>(0, Allocator.Temp);
+                var updated = new NativeArray<XRAnchor>(updatedAnchorList.ToArray(), Allocator.Temp);
+                var removed = new NativeArray<TrackableId>(0, Allocator.Temp);
+                try
+                {
+                    return TrackableChanges<XRAnchor>.CopyFrom(added, updated, removed, allocator);
+                }
+                finally
+                {
+                    added.Dispose();
+                    updated.Dispose();
+                    removed.Dispose();
+                }
 #else
                 return new TrackableChanges<XRAnchor>();
 #endif
             }
+
+#if ENABLE_PICO_XR_SDK || ENABLE_PICO_OPENXR_SDK
+            // escape-room-mr: locates an anchor and maps its location flags to a tracking state: Tracking when
+            // position and orientation are tracked, Limited when they are only valid (the headset is still
+            // relocalizing), None otherwise. Keeps fallbackPose when the located pose isn't valid.
+            private static XRAnchor LocateWithTrackingState(ulong anchorHandle, TrackableId trackableId,
+                Pose fallbackPose, IntPtr nativePtr)
+            {
+                var result = PXR_Plugin.MixedReality.UPxr_LocateAnchorWithFlags(anchorHandle, out var position,
+                    out var rotation, out var flags);
+                var pose = fallbackPose;
+                var trackingState = TrackingState.None;
+                if (result == PxrResult.SUCCESS && (flags & (ulong)PoseValidFlags) == (ulong)PoseValidFlags)
+                {
+                    pose = new Pose(position, rotation);
+                    trackingState = (flags & (ulong)PoseTrackedFlags) == (ulong)PoseTrackedFlags
+                        ? TrackingState.Tracking
+                        : TrackingState.Limited;
+                }
+
+                return new XRAnchor(trackableId, pose, trackingState, nativePtr);
+            }
+
+            private static bool IsSamePose(Pose a, Pose b)
+            {
+                return (a.position - b.position).sqrMagnitude < 1e-6f && Quaternion.Angle(a.rotation, b.rotation) < 0.1f;
+            }
+#endif
 
 #if ENABLE_PICO_XR_SDK || ENABLE_PICO_OPENXR_SDK
             private async void StartSpatialAnchorProvider()
@@ -121,6 +216,7 @@ namespace ByteDance.PICO.XR
                         trackableIdToHandleMap = new Dictionary<TrackableId, ulong>();
                         handleToXRAnchorMap = new Dictionary<ulong, XRAnchor>();
                         managedAnchorHandles = new HashSet<ulong>();
+                        nextLocateTime = new Dictionary<ulong, float>();
                         isInit = true;
                     }
                 }
@@ -590,6 +686,11 @@ namespace ByteDance.PICO.XR
                     var result = PXR_MixedReality.DestroyAnchor(anchorHandle);
                     if (result == PxrResult.SUCCESS)
                     {
+                        // escape-room-mr: forget the anchor, so GetChanges doesn't report (and AR Foundation
+                        // doesn't recreate) a destroyed anchor
+                        trackableIdToHandleMap.Remove(anchorId);
+                        handleToXRAnchorMap.Remove(anchorHandle);
+                        nextLocateTime.Remove(anchorHandle);
                         return true;
                     }
                     else
@@ -632,9 +733,10 @@ namespace ByteDance.PICO.XR
                     {
                         var nativePtr = new IntPtr((long)result1.anchorHandleList[i]);
                         synchronousResultStatus = new XRResultStatus(XRResultStatus.StatusCode.UnqualifiedSuccess);
-                        PXR_MixedReality.LocateAnchor(result1.anchorHandleList[i], out var position, out var quaternion);
-                        anchor =
- new XRAnchor(savedAnchorGuid, new Pose(position,quaternion), TrackingState.Tracking, nativePtr);
+                        // escape-room-mr: report the anchor's real tracking state (and its pose even when it's
+                        // valid but not tracked yet) instead of Tracking with a zero pose; GetChanges updates it.
+                        anchor = LocateWithTrackingState(result1.anchorHandleList[i], savedAnchorGuid, Pose.identity,
+                            nativePtr);
 
                         trackableIdToHandleMap[savedAnchorGuid] = result1.anchorHandleList[i];
                         handleToXRAnchorMap[result1.anchorHandleList[i]] = anchor;
